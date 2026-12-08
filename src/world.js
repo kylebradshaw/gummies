@@ -182,6 +182,8 @@ export function createWorld(canvas) {
     renderer, scene, camera, controls, shared,
     arenaR: 6.5,
     makeShadowBlob,
+    // a grab is not an OrbitControls 'start': keep the idle auto-orbit away
+    markInteract() { lastInteract = shared.time; },
     update, resize,
   };
 }

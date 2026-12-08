@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { smoothstep, yawFromQuat } from './physicsMath.js';
 
 // Procedural animation. No keyframes anywhere: locomotion is generated from
 // a handful of springs, an any-leg-count gait solver (distance-triggered
@@ -15,6 +16,8 @@ const _m1 = new THREE.Matrix4(), _m2 = new THREE.Matrix4(), _m3 = new THREE.Matr
 const _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _q3 = new THREE.Quaternion();
 const _e1 = new THREE.Euler();
 const ONE = new THREE.Vector3(1, 1, 1);
+const XAXIS = new THREE.Vector3(1, 0, 0);
+const RECOVER_TIME = 0.45;
 
 const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 const clamp = THREE.MathUtils.clamp;
@@ -125,6 +128,147 @@ class BaseAnimator {
     this.stridePhase = 0;
 
     this.baseSpeed = this.cruiseSpeed();
+
+    // physics hand-off: 'driven' (this animator owns the root), 'held' /
+    // 'tumble' (the rigid body `rb` owns it), 'recover' (blend back upright)
+    this.phys = 'driven';
+    this.rb = null;
+    this.recover = null;
+    this.airH = 0;
+    this.push = new THREE.Vector3(); // decaying shove from soft hits
+    this.inArena = true;
+    this.dizzy = 0;
+    this.hit = new Spring(6, 0.35); // impact squash, negative = squashed
+    this.flail = new Spring(5, 0.7);
+  }
+
+  get loose() { return this.phys === 'held' || this.phys === 'tumble'; }
+
+  // world pose of the body center for the kinematic rigid body
+  kinematicPose(out) {
+    _v1.set(0, this.c.dims.bodyCY, 0).applyMatrix4(this.rootMat);
+    const q = this.root.quaternion;
+    const still = this.phys === 'recover';
+    out.px = _v1.x; out.py = _v1.y; out.pz = _v1.z;
+    out.qx = q.x; out.qy = q.y; out.qz = q.z; out.qw = q.w;
+    out.vx = still ? 0 : this.vel.x; out.vy = still ? 0 : this.velY; out.vz = still ? 0 : this.vel.z;
+    return out;
+  }
+
+  setLoose(phys) {
+    this.phys = phys;
+    this.recover = null;
+    this.push.set(0, 0, 0);
+    this.onLoose();
+  }
+
+  onLoose() {}
+  onRecovered() {}
+  restY() { return 0; }
+
+  startRecover() {
+    this.phys = 'recover';
+    this.recover = {
+      t: 0,
+      q0: this.root.quaternion.clone(),
+      p0: this.root.position.clone(),
+      yaw: yawFromQuat(this.root.quaternion),
+      x: this.pos.x, z: this.pos.z, h0: this.airH,
+    };
+    this.vel.set(0, 0, 0);
+    this.speed = 0; this.targetSpeed = 0; this.velY = 0; this.angVel = 0;
+  }
+
+  // squash kick when a loose critter lands or gets hit
+  impact(v) {
+    const k = THREE.MathUtils.clamp((v - 0.6) / 6, 0, 1) * this.per.bounce;
+    this.hit.vel -= k * 9;
+    this.earPitch.vel += k * 4;
+  }
+
+  // soft hit while walking: stagger away from the thrower and look at it
+  bump(dir, v) {
+    if (this.phys !== 'driven') return;
+    const k = Math.min(v, 4);
+    this.push.x += dir.x * k;
+    this.push.z += dir.z * k;
+    this.lookTarget.yaw = clamp(wrapAngle(Math.atan2(-dir.x, -dir.z) - this.heading), -1.1, 1.1);
+    this.lookTarget.pitch = 0;
+    this.glanceT = 1.4;
+    this.cameraGazeT = 0;
+    this.earPitch.vel += 2;
+    this.bumpKick(k);
+  }
+
+  bumpKick() {}
+
+  squashFactor() { return clamp(1 + this.hit.v, 0.6, 1.3); }
+
+  applyLooseScale(sc) { this.root.scale.setScalar(sc); }
+
+  // root transform while the rigid body (or the recover blend) owns it
+  updateLoose(dt) {
+    const sc = this.spawnScale();
+    if (this.phys === 'recover') {
+      const r = this.recover;
+      r.t = Math.min(1, r.t + dt / RECOVER_TIME);
+      const e = smoothstep(0, 1, r.t);
+      _q1.setFromAxisAngle(UP, r.yaw);
+      this.root.quaternion.copy(r.q0).slerp(_q1, e);
+      this.root.position.copy(r.p0).lerp(_v1.set(r.x, this.restY(), r.z), e);
+      this.airH = lerp(r.h0, 0, e);
+      this.flail.to(0, dt);
+    } else {
+      const rb = this.rb;
+      if (rb) {
+        const p = rb.interpolatedPosition;
+        const q = rb.interpolatedQuaternion;
+        this.root.quaternion.set(q.x, q.y, q.z, q.w);
+        _v1.set(0, this.c.dims.bodyCY, 0).applyQuaternion(this.root.quaternion);
+        this.root.position.set(p.x - _v1.x, p.y - _v1.y, p.z - _v1.z);
+        this.pos.set(p.x, 0, p.z);
+        this.airH = Math.max(0, p.y - this.c.dims.bodyCY);
+        this.vel.set(rb.velocity.x, 0, rb.velocity.z);
+        this.velY = rb.velocity.y;
+        this.speed = this.vel.length();
+        this.angVel = clamp(rb.angularVelocity.y, -6, 6);
+      }
+      const v = Math.hypot(this.speed, this.velY);
+      this.flail.to(this.phys === 'held' ? 1 : clamp(v / 4, 0.35, 1), dt);
+    }
+    this.applyLooseScale(sc);
+    this.rootMat.compose(this.root.position, this.root.quaternion, this.root.scale);
+
+    if (this.recover && this.recover.t >= 1) {
+      const r = this.recover;
+      this.recover = null;
+      this.phys = 'driven';
+      this.heading = r.yaw;
+      this.pos.set(r.x, 0, r.z);
+      this.airH = 0;
+      this.dizzy = 1;
+      this.inArena = Math.hypot(r.x, r.z) <= this.ctx.arenaR;
+      if (this.inArena) {
+        this.state = 'idle';
+        this.stateT = 0.9;
+      } else {
+        // landed out on the meadow: walk back in
+        const k = (this.ctx.arenaR * 0.5) / Math.hypot(r.x, r.z);
+        this.wanderTarget.set(r.x * k, 0, r.z * k);
+        this.state = 'move';
+      }
+      this.onRecovered();
+    }
+  }
+
+  keepInArena() {
+    const rr = this.ctx.arenaR;
+    const d = Math.hypot(this.pos.x, this.pos.z);
+    if (d <= rr) this.inArena = true;
+    else if (this.inArena) {
+      this.pos.multiplyScalar(rr / d);
+      if (this.state === 'move') this.stateT = 0; // repick soon
+    }
   }
 
   init(pos, heading) {
@@ -153,6 +297,7 @@ class BaseAnimator {
 
   updateMode(dt) {
     this.modeT += dt;
+    this.hit.to(0, dt);
     if (this.mode === 'spawning' && this.modeT > 0.55) this.mode = 'live';
     if (this.mode === 'despawning' && this.modeT > 0.16) this.mode = 'dead';
   }
@@ -182,10 +327,16 @@ class BaseAnimator {
         const applied = clamp(turn, -maxTurn * dt, maxTurn * dt);
         this.heading += applied;
         this.angVel = lerp(this.angVel, applied / Math.max(dt, 1e-4), 0.2);
-        this.targetSpeed = this.baseSpeed * clamp(1.2 - Math.abs(turn) * 0.55, 0.25, 1);
+        this.targetSpeed = this.baseSpeed * clamp(1.2 - Math.abs(turn) * 0.55, 0.25, 1)
+          * (this.inArena ? 1 : 1.4);
       }
     }
     if (this.state === 'idle') this.angVel = lerp(this.angVel, 0, 0.1);
+
+    if (this.push.lengthSq() > 1e-5) {
+      this.pos.addScaledVector(this.push, dt);
+      this.push.multiplyScalar(Math.exp(-dt * 4));
+    }
 
     // gentle separation so critters do not merge into one blob
     for (const other of this.ctx.animators) {
@@ -204,12 +355,7 @@ class BaseAnimator {
     _v1.set(Math.sin(this.heading), 0, Math.cos(this.heading));
     this.vel.copy(_v1).multiplyScalar(this.speed);
     this.pos.addScaledVector(this.vel, dt);
-    const rr = this.ctx.arenaR;
-    const d = Math.hypot(this.pos.x, this.pos.z);
-    if (d > rr) {
-      this.pos.multiplyScalar(rr / d);
-      if (this.state === 'move') this.stateT = 0; // repick soon
-    }
+    this.keepInArena();
     this.stridePhase += (this.speed * dt) / Math.max(0.12, (this.g.legs?.len ?? 0.4) * 1.05) * 2.6;
   }
 
@@ -244,6 +390,12 @@ class BaseAnimator {
     if (speedNorm > 0.5) {
       this.lookTarget.yaw *= 0.9;
       this.lookTarget.tilt *= 0.9;
+    }
+    if (this.dizzy > 0) {
+      // seeing stars after a tumble
+      this.dizzy -= dt;
+      this.lookTarget.tilt = Math.sin(t * 9) * 0.3 * this.dizzy;
+      this.lookTarget.yaw = Math.sin(t * 6.3) * 0.4 * this.dizzy;
     }
 
     this.lookYaw.to(this.lookTarget.yaw, dt);
@@ -353,11 +505,16 @@ class BaseAnimator {
   }
 
   shadowInfo() {
-    return {
+    const info = {
       x: this.pos.x, z: this.pos.z,
       r: this.c.dims.shadowR * 1.6 * this.spawnScale(),
       opacity: 0.4,
     };
+    if (this.phys !== 'driven') {
+      info.r *= clamp(1 - this.airH * 0.25, 0.55, 1);
+      info.opacity *= clamp(1 - this.airH * 0.35, 0.3, 1);
+    }
+    return info;
   }
 }
 
@@ -390,6 +547,17 @@ class WalkerAnimator extends BaseAnimator {
     return this;
   }
 
+  onLoose() {
+    for (const leg of this.legs) leg.stepping = null;
+  }
+
+  onRecovered() {
+    this.bob.v = 0; this.bob.vel = 0; this.prevVelY = 0;
+    for (const leg of this.legs) this.homeWorld(leg, leg.planted);
+  }
+
+  bumpKick(k) { this.bob.vel -= 0.4 * k; }
+
   homeWorld(leg, out) {
     out.copy(leg.def.ankle).applyAxisAngle(UP, this.heading).add(this.pos);
     out.y = leg.def.ankle.y;
@@ -406,11 +574,33 @@ class WalkerAnimator extends BaseAnimator {
 
   update(dt, t) {
     this.updateMode(dt);
+    const driven = this.phys === 'driven';
+    const legLen = this.g.legs.len;
+    if (driven) this.updateDriven(dt, t, legLen);
+    else {
+      this.updateLoose(dt);
+      this.body.quaternion.identity();
+    }
+    this.body.position.copy(this.body.userData.restPos);
+    const br = 1 + Math.sin(t * 2.2 * this.per.pep) * 0.014;
+    this.body.scale.set(2 - br, br, 2 - br).multiplyScalar(0.5).addScalar(0.5); // gentle: avg with 1
+    const sq = this.squashFactor();
+    this.body.scale.multiply(_v1.set(1 / Math.sqrt(sq), sq, 1 / Math.sqrt(sq)));
+
+    this.updateLegs(driven, t, legLen);
+
+    this.updateHead(dt, t);
+    this.updateSecondary(dt, t);
+    this.updateArms(dt, t, this.loose ? 'flail' : 'walk');
+    this.updateWings(dt, t, 'flutter');
+  }
+
+  // wander, gait and lean while this animator owns the root
+  updateDriven(dt, t, legLen) {
     this.updateWander(dt);
     this.moveAlongHeading(dt);
 
     const speedNorm = clamp(this.speed / this.baseSpeed, 0, 1);
-    const legLen = this.g.legs.len;
 
     // ── gait: distance-triggered steps in two alternating groups ──
     let stepping = 0;
@@ -460,19 +650,27 @@ class WalkerAnimator extends BaseAnimator {
     // body lean: pitch into speed, roll into turns; breathing scale
     _e1.set(speedNorm * 0.08, 0, clamp(-this.angVel * 0.06 * (0.5 + speedNorm), -0.15, 0.15), 'XYZ');
     this.body.quaternion.setFromEuler(_e1);
-    this.body.position.copy(this.body.userData.restPos);
-    const br = 1 + Math.sin(t * 2.2 * this.per.pep) * 0.014;
-    this.body.scale.set(2 - br, br, 2 - br).multiplyScalar(0.5).addScalar(0.5); // gentle: avg with 1
+  }
 
-    // ── legs: two-bone IK to planted / stepping foot targets ──
+  // ── legs: two-bone IK to planted / stepping foot targets ──
+  updateLegs(driven, t, legLen) {
     const sc = this.spawnScale();
-    for (const leg of this.legs) {
+    const fl = driven ? 0 : this.flail.v;
+    for (let i = 0; i < this.legs.length; i++) {
+      const leg = this.legs[i];
       const d = leg.def;
       // temps: footW=_v2, hipW=_v3, poleW=_v4, dir n=_v5, kneeW=_v6, scratch=_v1/_v7
       let footW;
-      if (this.mode !== 'live') {
-        // while popping in/out, feet ride the (scaled) bind pose
-        footW = _v2.copy(d.ankle).applyMatrix4(this.rootMat);
+      if (this.mode !== 'live' || !driven) {
+        // while popping in/out or tumbling, feet ride the (scaled) bind
+        // pose, plus a root-space curl and kick when flailing
+        footW = _v2.copy(d.ankle);
+        if (fl > 1e-3) {
+          const ph = t * 11 + i * 1.7;
+          footW.y += legLen * 0.35 * fl * (0.6 + 0.4 * Math.sin(ph));
+          footW.z += legLen * 0.3 * fl * Math.cos(ph);
+        }
+        footW.applyMatrix4(this.rootMat);
         this.homeWorld(leg, leg.planted);
       } else if (leg.stepping) {
         const st = leg.stepping;
@@ -484,7 +682,7 @@ class WalkerAnimator extends BaseAnimator {
       }
 
       const hipW = _v3.copy(d.hip).applyMatrix4(this.rootMat);
-      const poleW = _v4.copy(d.pole).applyAxisAngle(UP, this.heading).normalize();
+      const poleW = _v4.copy(d.pole).applyQuaternion(this.root.quaternion).normalize();
 
       _v5.copy(footW).sub(hipW);
       let dist = _v5.length() / sc;
@@ -513,16 +711,11 @@ class WalkerAnimator extends BaseAnimator {
       setBoneWorld(lower, hipW, _q1, sc, kneeW, _q3);
 
       const toePitch = leg.stepping ? Math.sin(leg.stepping.t * Math.PI) * 0.5 : 0;
-      _q2.setFromEuler(_e1.set(toePitch, this.heading, 0, 'YXZ'));
-      // setBoneWorld consumes _q2 internally, so build the foot quat in _q1
-      _q1.copy(_q2);
+      // setBoneWorld consumes _q2 internally, so build the foot quat in _q1.
+      // root is yaw-only while driven, so this equals heading + toe pitch
+      _q1.setFromAxisAngle(XAXIS, toePitch).premultiply(this.root.quaternion);
       setBoneWorld(foot, kneeW, _q3, sc, footW, _q1);
     }
-
-    this.updateHead(dt, t);
-    this.updateSecondary(dt, t);
-    this.updateArms(dt, t, 'walk');
-    this.updateWings(dt, t, 'flutter');
   }
 }
 
@@ -540,8 +733,41 @@ class HopperAnimator extends BaseAnimator {
     this.baseSpeed = 1; // unused: hops carry the movement
   }
 
+  onLoose() {
+    this.hop = 'ground';
+    this.hopY = 0;
+    this.hopVel.set(0, 0, 0);
+  }
+
+  onRecovered() {
+    this.onLoose();
+    this.squash.v = 1; this.squash.vel = 0;
+    this.pitch.v = 0; this.pitch.vel = 0;
+  }
+
+  bumpKick(k) { this.squash.vel -= 2 * k; }
+
+  // squash along the body's up axis only while it is roughly upright; on its
+  // side a non-uniform root scale would shear, so pulse uniformly instead
+  applyLooseScale(sc) {
+    const sq = this.squashFactor();
+    const upY = _v1.set(0, 1, 0).applyQuaternion(this.root.quaternion).y;
+    if (upY > 0.6) this.root.scale.set(sc / Math.sqrt(sq), sc * sq, sc / Math.sqrt(sq));
+    else this.root.scale.setScalar(sc * (1 + (sq - 1) * 0.4));
+  }
+
   update(dt, t) {
     this.updateMode(dt);
+    if (this.phys !== 'driven') {
+      this.updateLoose(dt);
+      this.body.quaternion.identity();
+      this.body.position.copy(this.body.userData.restPos);
+      this.updateHead(dt, t);
+      this.updateSecondary(dt, t);
+      this.updateArms(dt, t, this.loose ? 'flail' : 'dangle');
+      this.updateWings(dt, t, 'flutter');
+      return;
+    }
     this.updateWander(dt);
     this.targetSpeed = 0; // never slides: all movement is ballistic
 
@@ -591,9 +817,7 @@ class HopperAnimator extends BaseAnimator {
       this.vel.copy(this.hopVel);
       this.speed = Math.hypot(this.hopVel.x, this.hopVel.z);
       squashTarget = clamp(1 + this.hopVel.y * 0.03, 0.95, 1.22);
-      const rr = this.ctx.arenaR;
-      const dCenter = Math.hypot(this.pos.x, this.pos.z);
-      if (dCenter > rr) this.pos.multiplyScalar(rr / dCenter);
+      this.keepInArena();
       if (this.hopY <= 0 && this.hopVel.y < 0) {
         this.hopY = 0;
         this.hop = 'ground';
@@ -629,6 +853,7 @@ class HopperAnimator extends BaseAnimator {
 
   shadowInfo() {
     const info = super.shadowInfo();
+    if (this.phys !== 'driven') return info;
     const h = this.hopY;
     info.r *= clamp(1 - h * 0.25, 0.55, 1);
     info.opacity = 0.42 * clamp(1 - h * 0.35, 0.3, 1);
@@ -650,8 +875,33 @@ class FlyerAnimator extends BaseAnimator {
     this.legSwing = new Spring(2.6, 0.4);
   }
 
+  onLoose() { this.glide = 0; }
+
+  onRecovered() {
+    this.lastY = undefined;
+    this.roll.v = 0; this.roll.vel = 0;
+    this.pitchS.v = 0; this.pitchS.vel = 0;
+  }
+
+  bumpKick(k) { this.pitchS.vel += 0.8 * k; }
+
+  restY() { return this.hoverBase; }
+
   update(dt, t) {
     this.updateMode(dt);
+    const sq = this.squashFactor();
+    this.body.scale.set(1 / Math.sqrt(sq), sq, 1 / Math.sqrt(sq));
+    if (this.phys !== 'driven') {
+      // knocked out of the air: flap like mad, then climb back to hover
+      this.updateLoose(dt);
+      this.body.quaternion.identity();
+      this.body.position.copy(this.body.userData.restPos);
+      this.updateHead(dt, t);
+      this.updateSecondary(dt, t);
+      this.updateArms(dt, t, this.loose ? 'flail' : 'dangle');
+      this.updateWings(dt, t, 'fly');
+      return;
+    }
     this.updateWander(dt);
     this.moveAlongHeading(dt);
 
@@ -700,6 +950,7 @@ class FlyerAnimator extends BaseAnimator {
 
   shadowInfo() {
     const info = super.shadowInfo();
+    if (this.phys !== 'driven') return info;
     const h = this.root.position.y;
     info.r *= clamp(1 - h * 0.2, 0.45, 1);
     info.opacity = 0.32 * clamp(1 - h * 0.28, 0.25, 1);

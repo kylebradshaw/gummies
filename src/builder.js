@@ -132,6 +132,7 @@ export function buildCreature(g, mats) {
 
   const rig = { legs: [], arms: [], wings: [], tail: [], ears: [] };
   const dims = { plan: g.plan };
+  const col = []; // physics collider spheres (creature space, body only)
 
   const iRoot = rb.add('root', V(0, 0, 0));
 
@@ -172,6 +173,7 @@ export function buildCreature(g, mats) {
         iParent: iBody, pal,
       });
     }
+    col.push({ x: 0, y: c1.y, z: 0, r: bodyR }, { x: 0, y: c2.y, z: c2.z, r: r2 });
     dims.hipY = hipY;
     dims.shadowR = Math.max(bodyR * 1.5, footR * 3);
   }
@@ -212,6 +214,7 @@ export function buildCreature(g, mats) {
         iParent: iRoot, pal,
       });
     }
+    col.push({ x: 0, y: rear.y, z: rear.z, r: bodyR }, { x: 0, y: front.y, z: front.z, r: bodyR * 0.9 });
     dims.hipY = hipY;
     dims.shadowR = halfLen + bodyR;
   }
@@ -247,6 +250,10 @@ export function buildCreature(g, mats) {
         iParent: iRoot, pal,
       });
     }
+    col.push(
+      { x: 0, y: bodyCY + bodyR * 0.14, z: -halfLen, r: bodyR * 1.05 },
+      { x: 0, y: bodyCY, z: halfLen * 0.28, r: bodyR * 0.9 },
+    );
     dims.hipY = hipY;
     dims.shadowR = halfLen + legLen * 0.6;
   }
@@ -281,6 +288,7 @@ export function buildCreature(g, mats) {
         iParent: iBody, pal,
       });
     }
+    col.push({ x: 0, y: bodyCY, z: 0, r: bodyR * 0.95 });
     dims.shadowR = bodyR * 1.35;
   }
 
@@ -325,6 +333,7 @@ export function buildCreature(g, mats) {
         iParent: iBody, pal,
       });
     }
+    col.push({ x: 0, y: bodyCY, z: 0, r: bodyR });
     dims.shadowR = bodyR * 1.3;
   }
 
@@ -564,6 +573,13 @@ export function buildCreature(g, mats) {
     }
   }
 
+  // colliders are stored relative to the body center (the rigid body origin).
+  // Upright, no sphere may dip below the ground or a critter that turns
+  // dynamic gets shoved upward by the floor.
+  dims.scruffY = Math.max(...col.map((c) => c.y + c.r)) * 0.9 - bodyCY;
+  if (!g.head.merged) col.push({ x: 0, y: headPos.y, z: headPos.z, r: headR * 0.9 });
+  dims.colliders = col.map((c) => ({ x: c.x, y: c.y - bodyCY, z: c.z, r: Math.min(c.r, c.y) }));
+  console.assert(dims.colliders.every((c) => c.r > 0.05 * s), 'collider too small', g.plan, dims.colliders);
   dims.bodyCY = bodyCY;
   dims.height = height;
   dims.hitR = Math.max(g.body.r * 2, height * 0.55);

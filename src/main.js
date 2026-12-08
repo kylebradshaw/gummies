@@ -6,6 +6,8 @@ import { makeAnimator } from './animator.js';
 import { createParticles } from './particles.js';
 import { createSFX } from './sfx.js';
 import { createUI } from './ui.js';
+import { createPhysics } from './physics.js';
+import { createInteract } from './interact.js';
 import { makeToonMaterial, makeOutlineMaterial } from './toonMaterial.js';
 import { funSeed, hashSeed } from './rng.js';
 
@@ -29,7 +31,11 @@ const ctx = {
   sfx,
   camera: world.camera,
   animators: [],
+  respawn: respawnInArena,
 };
+
+const physics = createPhysics(ctx, critters);
+if (new URLSearchParams(location.search).has('phys')) physics.setDebug(world.scene, true);
 
 let batchSeed = funSeed();
 let planFilter = 'mix';
@@ -68,6 +74,8 @@ function spawnOne({ seed, plan, pos, heading, announce = false }) {
 }
 
 function removeCritter(rec) {
+  interact.dropIf(rec);
+  physics.removeCreature(rec);
   world.scene.remove(rec.creature.group);
   world.scene.remove(rec.shadow);
   rec.creature.dispose();
@@ -95,7 +103,7 @@ function newBatch() {
   batchSeed = funSeed();
   ui.setSeed(batchSeed);
   shufflePlans();
-  for (const rec of [...critters]) rec.animator.despawn();
+  for (const rec of [...critters]) retire(rec);
   for (let i = 0; i < HERD; i++) {
     const a = (i / HERD) * Math.PI * 2 + Math.random() * 0.5;
     const r = 2.6 + Math.random() * 1.6;
@@ -107,50 +115,39 @@ function newBatch() {
   }
 }
 
-// ── click a critter to reroll it ─────────────────────────────────────────
+// ── tap a critter to reroll it, drag to throw it ─────────────────────────
 
-const raycaster = new THREE.Raycaster();
-const pointer = new THREE.Vector2();
-let downAt = null;
+function retire(rec) {
+  interact.dropIf(rec);
+  rec.animator.despawn();
+}
 
-world.renderer.domElement.addEventListener('pointerdown', (e) => {
-  downAt = { x: e.clientX, y: e.clientY, t: performance.now() };
-});
-
-world.renderer.domElement.addEventListener('pointerup', (e) => {
-  if (!downAt) return;
-  const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
-  const held = performance.now() - downAt.t;
-  downAt = null;
-  if (moved > 8 || held > 350) return; // was a camera drag
-
-  pointer.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
-  raycaster.setFromCamera(pointer, world.camera);
-
-  let best = null;
-  let bestD = Infinity;
-  const center = new THREE.Vector3();
-  for (const rec of critters) {
-    if (rec.animator.mode !== 'live') continue;
-    center.copy(rec.animator.pos);
-    center.y = rec.animator.root.position.y + rec.creature.dims.height * 0.5;
-    const d = raycaster.ray.distanceToPoint(center);
-    if (d < rec.creature.dims.hitR && d < bestD) { bestD = d; best = rec; }
-  }
-  if (!best) return;
-
-  const pos = best.animator.pos.clone();
-  const heading = best.animator.heading;
+function reroll(rec, pos, heading, announce) {
   const plan = planFilter === 'mix' ? null : planFilter;
-  particles.dust(pos, 4, 0.6);
-  best.animator.despawn();
-  sfx.thump(0.8);
+  retire(rec);
   setTimeout(() => {
     spawnOne({
       seed: `${batchSeed}:${spawnCounter++}${Math.floor(Math.random() * 999)}`,
-      plan, pos, heading, announce: true,
+      plan, pos, heading, announce,
     });
   }, 220);
+}
+
+// physics safety net: a critter left the map (or broke), bring a fresh one home
+function respawnInArena(rec) {
+  const a = Math.random() * Math.PI * 2;
+  const r = Math.random() * world.arenaR * 0.6;
+  reroll(rec, new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r), a, false);
+}
+
+const interact = createInteract({
+  world, physics, critters, sfx,
+  onTap(rec) {
+    const pos = rec.animator.pos.clone();
+    particles.dust(pos, 4, 0.6);
+    sfx.thump(0.8);
+    reroll(rec, pos, rec.animator.heading, true);
+  },
 });
 
 // ── main loop ────────────────────────────────────────────────────────────
@@ -173,6 +170,9 @@ world.renderer.setAnimationLoop((now) => {
     herdCenter.divideScalar(critters.length);
   }
   world.update(dt, t, critters.length ? herdCenter : null);
+
+  interact.update(dt);
+  physics.step(dt);
 
   for (const rec of [...critters]) {
     rec.animator.update(dt, t);
@@ -207,7 +207,7 @@ world.renderer.setAnimationLoop((now) => {
 });
 
 // debug handle (harmless in production, invaluable while iterating)
-window.SQ = { world, critters, ctx };
+window.SQ = { world, critters, ctx, physics, interact };
 
 // ── first batch ──────────────────────────────────────────────────────────
 

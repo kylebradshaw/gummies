@@ -8,7 +8,8 @@ procedural animation. Toon styled, mobile-performant, zero art assets.
 
 - `npm run dev` starts vite (use `--port NNNN --strictPort` for a fixed port)
 - `npm run build` production build
-- No test suite; verification is visual (run the app, watch the critters)
+- `npm test` vitest, covers only the pure math in `src/physicsMath.js`
+- Everything else is verified visually (run the app, watch the critters)
 
 ## Architecture
 
@@ -43,7 +44,15 @@ seed -> genome.js -> builder.js -> animator.js
   idle auto-orbit + herd-centroid drift
 - `src/particles.js` instanced dust/rings/confetti (3 draw calls total)
 - `src/sfx.js` tiny WebAudio synth, all try/catch guarded, muted until gesture
-- `src/main.js` glue: batches, click-to-reroll, adaptive pixel ratio
+- `src/physics.js` the only cannon-es importer. One rigid body per live critter
+  (sphere colliders from `dims.colliders`, origin at the body center, mass =
+  size^3). KINEMATIC while the animator drives it, DYNAMIC while held or
+  tumbling. Resolves hits, settling and the off-map safety net
+- `src/physicsMath.js` pure helpers (flick velocity, momentum exchange,
+  speed-based restitution, settle tracker, yaw from a tumbled quaternion)
+- `src/interact.js` pointer gestures: tap to reroll, press + drag to pick up
+  by the scruff, flick to throw
+- `src/main.js` glue: batches, reroll, loop order, adaptive pixel ratio
 
 ## Conventions and gotchas
 
@@ -57,7 +66,25 @@ seed -> genome.js -> builder.js -> animator.js
 - Skinned meshes must keep frustumCulled = false (bones move far from origin)
 - Shared materials: one body material for all creatures (palettes live in
   vertex colors). Dispose geometry per creature, never the shared materials
-- window.SQ exposes { world, critters, ctx } for debugging in the console
+- window.SQ exposes { world, critters, ctx, physics, interact } for debugging
+- Animator `phys` state is separate from life-cycle `mode`: driven (animator
+  owns the root) -> held / tumble (rigid body owns it, read through
+  `animator.rb`) -> recover (0.45 s blend upright) -> driven. Only the
+  locomotion part of each `update` branches on it; IK, head and secondary
+  motion are shared
+- Loop order matters: interact.update, physics.step, then animators (loose
+  ones read the interpolated body pose of that same frame)
+- cannon-es: never change body types or add/remove bodies inside a `collide`
+  handler. Hits are queued and resolved in the world `postStep` event. A
+  driven (kinematic) critter is infinite mass to the solver, so hits on it
+  use `exchange()` with the pre-impact velocities. Keep `allowSleep` false
+- Walker root scale must stay uniform (IK). Impact squash goes on the body
+  bone; only hoppers squash the root, and only while roughly upright
+- interact.js listens on window in the capture phase so it can disable
+  OrbitControls before the canvas listener runs. Grabs call
+  world.markInteract() to hold off the idle auto-orbit
+- No walls: a thrown critter can land outside arenaR and walks back
+  (`inArena`); the arena clamp only applies to critters already inside
 - Keep genome part radii comfortably above the voxel cell (~0.05 * size min)
   or surface nets will alias thin limbs
 
@@ -66,3 +93,7 @@ seed -> genome.js -> builder.js -> animator.js
 Run dev server, then in the browser console use window.SQ to inspect state.
 Chip buttons force a single body plan for the next batch, which is the
 fastest way to eyeball one plan's gait and proportions.
+
+Physics: load with `?phys` to draw collider wireframes. Throw from the
+console with `SQ.physics.throw(SQ.critters[0], { x: 5, y: 5, z: 0 })` and
+watch `SQ.critters.map(c => c.animator.phys)` return to `driven`.
