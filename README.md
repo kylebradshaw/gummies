@@ -1,4 +1,4 @@
-# Squishlings
+# Gummies
 
 A procedural creature lab. Every critter is grown from a seed: blobby SDF
 primitives blended into one seamless toon-shaded body, meshed once at spawn,
@@ -57,3 +57,4 @@ Chips force a body plan: biped, quad, bug, hopper, flyer.
   adaptive pixel ratio.
 
 Made with Three.js + Vite. Sounds are synthesized in WebAudio.
+# gummies
